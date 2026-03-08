@@ -37,7 +37,7 @@ internal static class XoPing
     };
 
     private const int TimeoutMs    = 3000;
-    private const int MaxParallel  = 50;   // max concurrent hosts in range scan
+    private const int MaxParallel  = 100;  // max concurrent hosts in range scan
 
     // ── Entry point ───────────────────────────────────────────────────────────
 
@@ -317,7 +317,10 @@ internal static class XoPing
 
     private static void PrintUsage()
     {
-        Console.WriteLine("XoPing -- TCP-based host reachability check");
+        Console.WriteLine("XoPing -- by Thierry Bremard - t.bremard@gmail.com");
+        Console.WriteLine("TCP-based host reachability check");
+        Console.WriteLine("(For networks \"secured\" by people who block ICMP and think");
+        Console.WriteLine(" that makes them invisible -- spoiler: it doesn't.)");
         Console.WriteLine();
         Console.WriteLine("Usage:  xoping [options] <target>");
         Console.WriteLine();
