@@ -36,7 +36,8 @@ internal static class XoPing
         (1433, "MSSQL"),
     };
 
-    private const int TimeoutMs = 3000;
+    private const int TimeoutMs    = 3000;
+    private const int MaxParallel  = 50;   // max concurrent hosts in range scan
 
     // ── Entry point ───────────────────────────────────────────────────────────
 
@@ -49,9 +50,19 @@ internal static class XoPing
             return 0;
         }
 
-        bool verbose = opts.Value.Verbose;
-        string host  = opts.Value.Host;
+        bool   verbose = opts.Value.Verbose;
+        string target  = opts.Value.Target;
 
+        if (IsRange(target))
+            return await RunRange(target, verbose);
+        else
+            return await RunSingle(target, verbose);
+    }
+
+    // ── Single host ───────────────────────────────────────────────────────────
+
+    private static async Task<int> RunSingle(string host, bool verbose)
+    {
         if (verbose)
         {
             Console.WriteLine($"XoPing  : {host}");
@@ -61,9 +72,9 @@ internal static class XoPing
             Console.WriteLine("Stage 1 — DNS resolution...");
         }
 
-        IPAddress? target = ResolveIPv4(host, verbose);
+        IPAddress? ip = ResolveIPv4(host, verbose);
 
-        if (target is null)
+        if (ip is null)
         {
             PrintStatus(host, null, false, 0, verbose);
             return 1;
@@ -71,31 +82,136 @@ internal static class XoPing
 
         if (verbose)
         {
-            Console.WriteLine($"  [ok] Resolved -> {target}");
+            Console.WriteLine($"  [ok] Resolved -> {ip}");
             Console.WriteLine();
             Console.WriteLine("Stage 2 — TCP probing...");
         }
         else
         {
-            Console.WriteLine($"{host} -> {target}");
+            Console.WriteLine($"{host} -> {ip}");
         }
 
         var sw = Stopwatch.StartNew();
-        bool up = await ProbeAllAsync(target, verbose);
+        bool up = await ProbeAllAsync(ip, verbose);
         sw.Stop();
 
         if (verbose)
             Console.WriteLine();
 
-        PrintStatus(host, target, up, sw.ElapsedMilliseconds, verbose);
+        PrintStatus(host, ip, up, sw.ElapsedMilliseconds, verbose);
         return up ? 0 : 1;
     }
 
+    // ── Range scan ────────────────────────────────────────────────────────────
+
+    private static async Task<int> RunRange(string range, bool verbose)
+    {
+        List<IPAddress> addresses = ExpandRange(range).ToList();
+
+        if (verbose)
+        {
+            Console.WriteLine($"XoPing  : {range}  ({addresses.Count} hosts)");
+            Console.WriteLine($"Ports   : {string.Join(", ", Probes.Select(p => p.Port))}");
+            Console.WriteLine($"Timeout : {TimeoutMs / 1000}s");
+            Console.WriteLine();
+        }
+
+        int upCount   = 0;
+        int doneCount = 0;
+        var sem       = new SemaphoreSlim(MaxParallel);
+        var lockObj   = new object();
+        var sw        = Stopwatch.StartNew();
+
+        var tasks = new List<Task>();
+        foreach (IPAddress ip in addresses)
+        {
+            await sem.WaitAsync();
+            tasks.Add(Task.Run(async () =>
+            {
+                try
+                {
+                    bool up = await ProbeAllAsync(ip, verbose: false);
+                    lock (lockObj)
+                    {
+                        if (up) upCount++;
+                        doneCount++;
+                    }
+                    if (up) PrintRangeResult(ip);
+                }
+                finally
+                {
+                    sem.Release();
+                }
+            }));
+        }
+
+        await Task.WhenAll(tasks);
+        sw.Stop();
+
+        Console.WriteLine();
+        Console.WriteLine($"Scanned {addresses.Count} hosts: {upCount} up, {addresses.Count - upCount} down  ({sw.Elapsed:hh\\:mm\\:ss\\.fff})");
+        return upCount > 0 ? 0 : 1;
+    }
+
+    private static void PrintRangeResult(IPAddress ip)
+    {
+        lock (typeof(Console))
+        {
+            Console.Write($"{ip,-16}  ");
+            Console.ForegroundColor = ConsoleColor.Green;
+            Console.Write("UP");
+            Console.ResetColor();
+            Console.WriteLine();
+        }
+    }
+
+    // ── Range expansion ───────────────────────────────────────────────────────
+
+    private static bool IsRange(string s) => s.Contains('/') || s.Contains('*');
+
+    private static IEnumerable<IPAddress> ExpandRange(string range)
+    {
+        if (range.Contains('/'))  return ExpandCidr(range);
+        if (range.Contains('*'))  return ExpandWildcard(range);
+        return Enumerable.Empty<IPAddress>();
+    }
+
+    private static IEnumerable<IPAddress> ExpandCidr(string cidr)
+    {
+        string[] parts  = cidr.Split('/');
+        uint     base32 = IpToUint(IPAddress.Parse(parts[0]));
+        int      prefix = int.Parse(parts[1]);
+        uint     mask   = prefix == 0 ? 0u : ~0u << (32 - prefix);
+        uint     net    = base32 & mask;
+        uint     count  = 1u << (32 - prefix);
+
+        // skip network address (i=0) and broadcast (i=count-1)
+        for (uint i = 1; i < count - 1; i++)
+            yield return UintToIp(net + i);
+    }
+
+    private static IEnumerable<IPAddress> ExpandWildcard(string pattern)
+    {
+        // supports trailing .* — e.g. 192.168.1.*
+        string prefix = pattern[..^1]; // remove '*'
+        for (int i = 1; i <= 254; i++)
+            yield return IPAddress.Parse(prefix + i);
+    }
+
+    private static uint IpToUint(IPAddress ip)
+    {
+        byte[] b = ip.GetAddressBytes();
+        return (uint)(b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]);
+    }
+
+    private static IPAddress UintToIp(uint addr) =>
+        new(new byte[] { (byte)(addr >> 24), (byte)(addr >> 16), (byte)(addr >> 8), (byte)addr });
+
     // ── Arg parsing ───────────────────────────────────────────────────────────
 
-    private static (string Host, bool Verbose)? ParseArgs(string[] args)
+    private static (string Target, bool Verbose)? ParseArgs(string[] args)
     {
-        string? host    = null;
+        string? target  = null;
         bool    verbose = false;
 
         foreach (string arg in args)
@@ -105,10 +221,10 @@ internal static class XoPing
             else if (arg is "-h" or "--help")
                 return null;
             else if (!arg.StartsWith('-'))
-                host = arg;
+                target = arg;
         }
 
-        return host is null ? null : (host, verbose);
+        return target is null ? null : (target, verbose);
     }
 
     // ── Output ────────────────────────────────────────────────────────────────
@@ -130,7 +246,7 @@ internal static class XoPing
         Console.WriteLine();
     }
 
-    // ── Stage 1 : DNS ─────────────────────────────────────────────────────────
+    // ── DNS ───────────────────────────────────────────────────────────────────
 
     private static IPAddress? ResolveIPv4(string host, bool verbose)
     {
@@ -152,7 +268,7 @@ internal static class XoPing
         }
     }
 
-    // ── Stage 2 : concurrent TCP probes ──────────────────────────────────────
+    // ── TCP probes ────────────────────────────────────────────────────────────
 
     private static async Task<bool> ProbeAllAsync(IPAddress target, bool verbose)
     {
@@ -164,13 +280,11 @@ internal static class XoPing
 
         if (verbose)
         {
-            // Wait for all — show every open port
             bool[] results = await Task.WhenAll(tasks);
             return results.Any(r => r);
         }
         else
         {
-            // Stop at first ACK
             while (tasks.Count > 0)
             {
                 Task<bool> done = await Task.WhenAny(tasks);
@@ -205,7 +319,12 @@ internal static class XoPing
     {
         Console.WriteLine("XoPing -- TCP-based host reachability check");
         Console.WriteLine();
-        Console.WriteLine("Usage:  xoping [options] <hostname>");
+        Console.WriteLine("Usage:  xoping [options] <target>");
+        Console.WriteLine();
+        Console.WriteLine("Target:");
+        Console.WriteLine("  hostname          single host    e.g.  myspector.com");
+        Console.WriteLine("  x.x.x.x/prefix   CIDR range     e.g.  192.168.1.0/24");
+        Console.WriteLine("  x.x.x.*          wildcard       e.g.  192.168.1.*");
         Console.WriteLine();
         Console.WriteLine("Options:");
         Console.WriteLine("  -v, --verbose   Show DNS resolution and per-port results");
