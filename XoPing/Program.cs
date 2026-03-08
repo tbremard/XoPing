@@ -9,10 +9,6 @@ using System.Threading.Tasks;
 
 namespace XoPing;
 
-/// <summary>
-/// XoPing — TCP-based ping for environments where ICMP is blocked.
-/// Probes a set of common ports in parallel using the system DNS resolver.
-/// </summary>
 internal static class XoPing
 {
     private static readonly List<(int Port, string Label)> Probes = new()
@@ -46,111 +42,174 @@ internal static class XoPing
 
     internal static async Task<int> Main(string[] args)
     {
-        if (args.Length == 0 || args[0] is "-h" or "--help")
+        var opts = ParseArgs(args);
+        if (opts is null)
         {
             PrintUsage();
             return 0;
         }
 
-        string host = args[0];
+        bool verbose = opts.Value.Verbose;
+        string host  = opts.Value.Host;
 
-        Console.WriteLine($"XoPing  : {host}");
-        Console.WriteLine($"Ports   : {string.Join(", ", Probes.Select(p => p.Port))}");
-        Console.WriteLine($"Timeout : {TimeoutMs / 1000}s");
-        Console.WriteLine();
+        if (verbose)
+        {
+            Console.WriteLine($"XoPing  : {host}");
+            Console.WriteLine($"Ports   : {string.Join(", ", Probes.Select(p => p.Port))}");
+            Console.WriteLine($"Timeout : {TimeoutMs / 1000}s");
+            Console.WriteLine();
+            Console.WriteLine("Stage 1 — DNS resolution...");
+        }
 
-        // Stage 1 — DNS (synchronous, blocking — fail fast before spawning tasks)
-        Console.WriteLine("Stage 1 — DNS resolution...");
-        IPAddress? target = ResolveIPv4(host);
+        IPAddress? target = ResolveIPv4(host, verbose);
 
         if (target is null)
         {
-            Console.WriteLine();
-            Console.WriteLine("RESULT  : DOWN (DNS failure)");
+            PrintStatus(host, null, false, 0, verbose);
             return 1;
         }
 
-        Console.WriteLine($"  [ok] Resolved -> {target}");
-        Console.WriteLine();
+        if (verbose)
+        {
+            Console.WriteLine($"  [ok] Resolved -> {target}");
+            Console.WriteLine();
+            Console.WriteLine("Stage 2 — TCP probing...");
+        }
+        else
+        {
+            Console.WriteLine($"{host} -> {target}");
+        }
 
-        // Stage 2 — TCP probes (all concurrent)
-        Console.WriteLine("Stage 2 — TCP probing...");
         var sw = Stopwatch.StartNew();
-        bool up = await ProbeAllAsync(target);
+        bool up = await ProbeAllAsync(target, verbose);
         sw.Stop();
 
-        Console.WriteLine();
-        string status = up ? "UP" : "DOWN";
-        Console.WriteLine($"RESULT  : {status}  ({sw.ElapsedMilliseconds} ms)");
+        if (verbose)
+            Console.WriteLine();
+
+        PrintStatus(host, target, up, sw.ElapsedMilliseconds, verbose);
         return up ? 0 : 1;
+    }
+
+    // ── Arg parsing ───────────────────────────────────────────────────────────
+
+    private static (string Host, bool Verbose)? ParseArgs(string[] args)
+    {
+        string? host    = null;
+        bool    verbose = false;
+
+        foreach (string arg in args)
+        {
+            if (arg is "-v" or "--verbose")
+                verbose = true;
+            else if (arg is "-h" or "--help")
+                return null;
+            else if (!arg.StartsWith('-'))
+                host = arg;
+        }
+
+        return host is null ? null : (host, verbose);
+    }
+
+    // ── Output ────────────────────────────────────────────────────────────────
+
+    private static void PrintStatus(string host, IPAddress? ip, bool up, long ms, bool verbose)
+    {
+        if (verbose || ip is null)
+        {
+            string ipStr = ip is null ? "DNS failure" : ip.ToString();
+            Console.WriteLine($"{host} -> {ipStr}");
+        }
+
+        Console.Write("Status: ");
+        Console.ForegroundColor = up ? ConsoleColor.Green : ConsoleColor.Red;
+        Console.Write(up ? "UP" : "DOWN");
+        Console.ResetColor();
+        if (verbose)
+            Console.Write($"  ({ms} ms)");
+        Console.WriteLine();
     }
 
     // ── Stage 1 : DNS ─────────────────────────────────────────────────────────
 
-    private static IPAddress? ResolveIPv4(string host)
+    private static IPAddress? ResolveIPv4(string host, bool verbose)
     {
         try
         {
             IPAddress[] addresses = Dns.GetHostAddresses(host);
             IPAddress? ipv4 = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
 
-            if (ipv4 is null)
+            if (ipv4 is null && verbose)
                 Console.WriteLine("  [!] No IPv4 address found (IPv6-only host?)");
 
             return ipv4;
         }
         catch (SocketException ex)
         {
-            Console.WriteLine($"  [!] DNS resolution failed: {ex.Message}");
+            if (verbose)
+                Console.WriteLine($"  [!] DNS resolution failed: {ex.Message}");
             return null;
         }
     }
 
     // ── Stage 2 : concurrent TCP probes ──────────────────────────────────────
 
-    private static async Task<bool> ProbeAllAsync(IPAddress target)
+    private static async Task<bool> ProbeAllAsync(IPAddress target, bool verbose)
     {
         using var cts = new CancellationTokenSource(TimeoutMs);
 
         var tasks = new List<Task<bool>>();
         foreach (var (port, label) in Probes)
-            tasks.Add(ProbePortAsync(target, port, label, cts.Token));
+            tasks.Add(ProbePortAsync(target, port, label, verbose, cts.Token));
 
-        bool[] results = await Task.WhenAll(tasks);
-        return results.Any(r => r);
+        if (verbose)
+        {
+            // Wait for all — show every open port
+            bool[] results = await Task.WhenAll(tasks);
+            return results.Any(r => r);
+        }
+        else
+        {
+            // Stop at first ACK
+            while (tasks.Count > 0)
+            {
+                Task<bool> done = await Task.WhenAny(tasks);
+                if (await done)
+                {
+                    cts.Cancel();
+                    return true;
+                }
+                tasks.Remove(done);
+            }
+            return false;
+        }
     }
 
-    private static async Task<bool> ProbePortAsync(IPAddress target, int port, string label, CancellationToken ct)
+    private static async Task<bool> ProbePortAsync(IPAddress target, int port, string label, bool verbose, CancellationToken ct)
     {
         try
         {
             using var client = new TcpClient();
             await client.ConnectAsync(target, port, ct);
-            Console.WriteLine($"  [+] {port,5}  {label,-10} open");
+            if (verbose)
+                Console.WriteLine($"  [+] {port,5}  {label,-12} open");
             return true;
         }
-        catch (OperationCanceledException)
-        {
-            return false;
-        }
-        catch
-        {
-            return false;
-        }
+        catch (OperationCanceledException) { return false; }
+        catch                              { return false; }
     }
 
-    // ── Helpers ───────────────────────────────────────────────────────────────
+    // ── Help ──────────────────────────────────────────────────────────────────
 
     private static void PrintUsage()
     {
         Console.WriteLine("XoPing -- TCP-based host reachability check");
         Console.WriteLine();
-        Console.WriteLine("Usage:");
-        Console.WriteLine("  xoping <hostname>");
+        Console.WriteLine("Usage:  xoping [options] <hostname>");
         Console.WriteLine();
-        Console.WriteLine("Examples:");
-        Console.WriteLine("  xoping google.com");
-        Console.WriteLine("  xoping myspector.com");
+        Console.WriteLine("Options:");
+        Console.WriteLine("  -v, --verbose   Show DNS resolution and per-port results");
+        Console.WriteLine("  -h, --help      Show this help");
         Console.WriteLine();
         Console.WriteLine("Probes these ports in parallel:");
         foreach (var (port, label) in Probes)
